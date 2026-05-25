@@ -4,48 +4,58 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-OrcaSlicer is an open-source 3D slicer application forked from Bambu Studio, built using C++ with wxWidgets for the GUI and CMake as the build system. The project uses a modular architecture with separate libraries for core slicing functionality, GUI components, and platform-specific code.
+This is a **fork of OrcaSlicer** that restores full BambuNetwork support for Bambu Lab printers. The core addition is a Linux bridge (`pjarczak_bambu_linux_host`) that loads Bambu's proprietary shared libraries via `dlopen()` and communicates with OrcaSlicer through a JSON-based RPC protocol over stdin/stdout. This enables cloud printing, printer discovery, camera streaming, and job management on all platforms -- even where Bambu's libraries don't natively run (Windows via WSL, macOS via Lima/Docker).
+
+Repository: `flabanabba8/OrcaSlicer-bambulab` (fork, not upstream `OrcaSlicer/OrcaSlicer`)
 
 ## Build Commands
 
+### Prerequisites (Linux)
+```bash
+# Install system dependencies
+sudo apt-get install -y build-essential cmake ninja-build git \
+    libgtk-3-dev libgl1-mesa-dev libglu1-mesa-dev libdbus-1-dev \
+    libssl-dev libcurl4-openssl-dev libudev-dev libwayland-dev
+
+# Build dependencies first (one-time, cached in deps/build/)
+./build_linux.sh -drlL
+```
+
+### Building on Linux
+```bash
+# Configure
+cmake -S . -B build -G "Ninja Multi-Config"
+
+# Build
+cmake --build build --config RelWithDebInfo --target all
+```
+
+### Building on macOS
+```bash
+# Build deps + slicer (arm64)
+./build_release_macos.sh -dx -1 -a arm64 -t 11.3    # deps
+./build_release_macos.sh -s -n -x -1 -a arm64 -t 11.3  # slicer
+
+# Or just the build step after configure:
+cmake --build build/arm64 --config RelWithDebInfo --target all
+```
+
 ### Building on Windows
-**Always use this command to build the project when testing build issues on Windows.**
 ```bash
-cmake --build . --config %build_type% --target ALL_BUILD -- -m
+# Build deps then slicer
+.\build_release_vs.bat deps
+.\build_release_vs.bat slicer
+
+# Or manual cmake build:
+cmake --build . --config Release --target ALL_BUILD -- -m
 ```
 
-### Building on macOS
-**Always use this command to build the project when testing build issues on macOS.**
+### Building the Linux Bridge (standalone)
 ```bash
-cmake --build build/arm64 --config RelWithDebInfo --target all --
+cmake -S . -B build -G "Ninja Multi-Config" -DORCA_TOOLS=ON
+cmake --build build --config Release --target pjarczak_bambu_linux_host
+bash tools/pjarczak_bambu_linux_host/package_linux_host_runtime.sh build
 ```
-
-### Building on Linux
- **Always use this command to build the project when testing build issues on Linux.**
-```bash
-cmake --build build/arm64 --config RelWithDebInfo --target all --
-
-```
-### Build test:
-
-**Always use this command to build the project when testing build issues on Windows.**
-```bash
-cmake --build . --config %build_type% --target ALL_BUILD -- -m
-```
-
-### Building on macOS
-**Always use this command to build the project when testing build issues on macOS.**
-```bash
-cmake --build build/arm64 --config RelWithDebInfo --target all --
-```
-
-### Building on Linux
- **Always use this command to build the project when testing build issues on Linux.**
-```bash
-cmake --build build --config RelWithDebInfo --target all --
-
-```
-
 
 ### Build System
 - Uses CMake with minimum version 3.13 (maximum 3.31.x on Windows)
@@ -72,24 +82,40 @@ Tests are located in the `tests/` directory and use the Catch2 testing framework
 
 Run all tests after building:
 ```bash
-cd build && ctest
-```
-
-Run tests with verbose output:
-```bash
 cd build && ctest --output-on-failure
 ```
 
 Run individual test suites:
 ```bash
-# From build directory
-ctest --test-dir ./tests/libslic3r/libslic3r_tests
-ctest --test-dir ./tests/fff_print/fff_print_tests
-ctest --test-dir ./tests/sla_print/sla_print_tests
-# and so on
+cd build && ctest -R libslic3r
+cd build && ctest -R fff_print
+cd build && ctest -R sla_print
 ```
 
 ## Architecture
+
+### Bridge Architecture (Fork-Specific)
+
+This fork's key addition is the Linux bridge for Bambu Lab network connectivity:
+
+- **`tools/pjarczak_bambu_linux_host/`** - Core bridge executable
+  - Loads `libbambu_networking.so` and `libBambuSource.so` via `dlopen()`
+  - Exposes BambuNetwork API over binary RPC protocol (stdin/stdout)
+  - Builds two ABI variants (`_abi0`/`_abi1`) for library compatibility
+  - Handles auth, device discovery, print jobs, camera streaming, FTP tunnels
+
+- **`tools/pjarczak_bambu_macos_linux_wrapper/`** - macOS bridge
+  - Runs the Linux host via Lima VM, Docker, or custom command
+
+- **`tools/pjarczak_bambu_runtime/`** - Runtime packaging
+  - `wsl/` - Windows WSL integration scripts
+  - `rootfs/` - Minimal WSL rootfs builder
+  - `macos/` - Lima-based macOS runtime
+  - `release/` - Release packaging scripts
+
+- **`src/slic3r/Utils/PJarczakLinuxBridge/`** - GUI integration
+  - Platform-specific launchers (Linux, macOS, Windows)
+  - RPC client, event pump, BambuNetwork API forwarder
 
 ### Core Libraries
 - **libslic3r/**: Core slicing engine and algorithms (platform-independent)
@@ -107,11 +133,11 @@ ctest --test-dir ./tests/sla_print/sla_print_tests
 - **src/slic3r/**: Main application framework and GUI
   - GUI application built with wxWidgets
   - Integration between libslic3r core and user interface
-  - Located in `src/slic3r/GUI/` (not shown in this directory but exists)
+  - GUI code in `src/slic3r/GUI/`
 
 ### Key Algorithmic Components
 - **Arachne Wall Generation**: Variable-width perimeter generation using skeletal trapezoidation
-- **Tree Supports**: Organic support generation algorithm  
+- **Tree Supports**: Organic support generation algorithm
 - **Lightning Infill**: Sparse infill optimization for internal structures
 - **Adaptive Slicing**: Variable layer height based on geometry
 - **Multi-material**: Multi-extruder and soluble support processing
@@ -120,7 +146,7 @@ ctest --test-dir ./tests/sla_print/sla_print_tests
 ### File Format Support
 - **3MF/BBS_3MF**: Native format with extensions for multi-material and metadata
 - **STL**: Standard tessellation language for 3D models
-- **AMF**: Additive Manufacturing Format with color/material support  
+- **AMF**: Additive Manufacturing Format with color/material support
 - **OBJ**: Wavefront OBJ with material definitions
 - **STEP**: CAD format support for precise geometry
 - **G-code**: Output format with extensive post-processing capabilities
@@ -139,12 +165,12 @@ ctest --test-dir ./tests/sla_print/sla_print_tests
 
 ### Resources and Configuration
 - `resources/profiles/` - Printer and material profiles organized by manufacturer
-- `resources/printers/` - Printer-specific configurations and G-code templates  
+- `resources/printers/` - Printer-specific configurations and G-code templates
 - `resources/images/` - UI icons, logos, calibration images
 - `resources/calib/` - Calibration test patterns and data
 - `resources/handy_models/` - Built-in test models (benchy, calibration cubes)
 
-### Internationalization and Localization  
+### Internationalization and Localization
 - `localization/i18n/` - Source translation files (.pot, .po)
 - `resources/i18n/` - Runtime language resources
 - Translation managed via `scripts/run_gettext.sh` / `scripts/run_gettext.bat`
@@ -155,65 +181,16 @@ ctest --test-dir ./tests/sla_print/sla_print_tests
 - Windows-specific build scripts and configurations
 - Linux distribution support scripts in `scripts/linux.d/`
 
-### Build and Development Tools
-- `cmake/modules/` - Custom CMake find modules and utilities
-- `scripts/` - Python utilities for profile generation and validation  
-- `tools/` - Windows build tools (gettext utilities)
-- `deps/` - External dependency build configurations
-
 ## Development Workflow
 
-### Code Style and Standards
+### Code Style
 - **C++17 standard** with selective C++20 features
-- **Naming conventions**: PascalCase for classes, snake_case for functions/variables
-- **Header guards**: Use `#pragma once` 
-- **Memory management**: Prefer smart pointers, RAII patterns
-- **Thread safety**: Use TBB for parallelization, be mindful of shared state
-
-### Common Development Tasks
-
-#### Adding New Print Settings
-1. Define setting in `PrintConfig.cpp` with proper bounds and defaults
-2. Add UI controls in appropriate GUI components  
-3. Update serialization in config save/load
-4. Add tooltips and help text for user guidance
-5. Test with different printer profiles
-
-#### Modifying Slicing Algorithms  
-1. Core algorithms live in `libslic3r/` subdirectories
-2. Performance-critical code should be profiled and optimized
-3. Consider multi-threading implications (TBB integration)
-4. Validate changes don't break existing profiles
-5. Add regression tests where appropriate
-
-#### GUI Development
-1. GUI code resides in `src/slic3r/GUI/` (not visible in current tree)
-2. Use existing wxWidgets patterns and custom controls
-3. Support both light and dark themes
-4. Consider DPI scaling on high-resolution displays
-5. Maintain cross-platform compatibility
-
-#### Adding Printer Support
-1. Create JSON profile in `resources/profiles/[manufacturer].json`
-2. Add printer-specific start/end G-code templates
-3. Configure build volume, capabilities, and material compatibility
-4. Test thoroughly with actual hardware when possible
-5. Follow existing profile structure and naming conventions
-
-### Dependencies and Build System
-- **CMake-based** with separate dependency building phase
-- **Dependencies** built once in `deps/build/`, then linked to main application  
-- **Cross-platform** considerations important for all changes
-- **Resource files** embedded at build time, platform-specific handling
-
-### Performance Considerations
-- **Slicing algorithms** are CPU-intensive, profile before optimizing
-- **Memory usage** can be substantial with complex models
-- **Multi-threading** extensively used via TBB
-- **File I/O** optimized for large 3MF files with embedded textures
-- **Real-time preview** requires efficient mesh processing
-
-## Important Development Notes
+- `.clang-format` enforces style: 4-space indents, 140-column limit
+- Run `clang-format -i <file>` before committing
+- **Naming**: PascalCase for classes, snake_case for functions/variables, SCREAMING_CASE for constants
+- **Headers**: `#pragma once`, self-contained
+- **Memory**: Prefer smart pointers, RAII patterns
+- **Threading**: Use TBB for parallelization, be mindful of shared state
 
 ### Codebase Navigation
 - Use search tools extensively - codebase has 500k+ lines
@@ -221,14 +198,7 @@ ctest --test-dir ./tests/sla_print/sla_print_tests
 - Core slicing: `libslic3r/Print.cpp` orchestrates the slicing pipeline
 - Configuration: `PrintConfig.cpp` defines all print/printer/material settings
 
-### Compatibility and Stability
-- **Backward compatibility** maintained for project files and profiles
-- **Cross-platform** support essential (Windows/macOS/Linux)  
-- **File format** changes require careful version handling
-- **Profile migrations** needed when settings change significantly
-
-### Quality and Testing
-- **Regression testing** important due to algorithm complexity
-- **Performance benchmarks** help catch performance regressions
-- **Memory leak** detection important for long-running GUI application
-- **Cross-platform** testing required before releases
+### Claude Code Commands
+- `/commit-push-pr` - Commit changes, push branch, and open a PR
+- `/dedupe` - Find duplicate GitHub issues
+- `/oncall-triage` - Triage and label critical issues
