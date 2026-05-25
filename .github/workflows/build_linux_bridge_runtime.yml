@@ -1,0 +1,93 @@
+name: Build Linux bridge runtime (shared)
+
+on:
+  workflow_call:
+    outputs:
+      runtime-artifact:
+        description: "Name of the linux host runtime artifact"
+        value: ${{ jobs.build.outputs.runtime-artifact }}
+      wsl-rootfs-artifact:
+        description: "Name of the WSL rootfs artifact"
+        value: ${{ jobs.build.outputs.wsl-rootfs-artifact }}
+
+jobs:
+  build:
+    name: Build Linux bridge runtime
+    runs-on: ubuntu-24.04
+    outputs:
+      runtime-artifact: linux-bridge-runtime-${{ github.sha }}
+      wsl-rootfs-artifact: linux-bridge-wsl-rootfs-${{ github.sha }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          lfs: 'false'
+
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~4.3.0"
+          useLocalCache: true
+          useCloudCache: true
+
+      - name: Apt-Install Dependencies
+        uses: ./.github/actions/apt-install-deps
+
+      - name: Cache Linux deps
+        id: cache-linux-deps
+        uses: actions/cache@v5
+        with:
+          path: deps/build
+          key: linux-bridge-deps-${{ hashFiles('deps/**', 'build_linux.sh') }}
+          restore-keys: |
+            linux-bridge-deps-
+
+      - name: Build Linux deps
+        if: steps.cache-linux-deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            echo "Build Linux deps attempt $attempt"
+            if ./build_linux.sh -drlL; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Transient dependency download/build failure, retrying after backoff"
+              sleep $((attempt * 20))
+            fi
+          done
+          exit 1
+
+      - name: Configure linux bridge host build
+        shell: bash
+        run: |
+          cmake -S . -B build -G "Ninja Multi-Config" -DORCA_TOOLS=ON
+
+      - name: Build linux host runtime and WSL rootfs
+        shell: bash
+        run: |
+          cmake --build build --config Release --target pjarczak_bambu_linux_host
+          bash tools/pjarczak_bambu_linux_host/package_linux_host_runtime.sh build
+          bash tools/pjarczak_bambu_runtime/rootfs/build_windows_wsl_rootfs.sh tools/pjarczak_bambu_runtime/rootfs/windows-wsl2-rootfs.tar
+          tar -czvf linux_host_runtime.tar.gz -C tools/pjarczak_bambu_linux_host/runtime linux-x86_64
+          tar -czvf wsl_rootfs.tar.gz -C tools/pjarczak_bambu_runtime/rootfs windows-wsl2-rootfs.tar
+
+      - name: Show packaged linux bridge runtime files
+        shell: bash
+        run: |
+          find tools/pjarczak_bambu_linux_host/runtime/linux-x86_64 -maxdepth 1 -type f | sort
+
+      - name: Upload linux host runtime artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-bridge-runtime-${{ github.sha }}
+          path: ./linux_host_runtime.tar.gz
+          if-no-files-found: error
+
+      - name: Upload WSL rootfs artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-bridge-wsl-rootfs-${{ github.sha }}
+          path: ./wsl_rootfs.tar.gz
+          if-no-files-found: error
